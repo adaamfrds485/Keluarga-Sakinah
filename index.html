@@ -3,6 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#DB2777" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Jurnal Ibadah" />
+  <link id="pwaManifestLink" rel="manifest" />
   <title>Jurnal Ibadahku — Pendamping Ibadah Muslimah</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -3775,6 +3781,11 @@
             <input type="text" id="settingCoupleCode" class="field-input" placeholder="Misal: keluarga-ahmad-2026" />
           </div>
         </div>
+        <div class="field-group">
+          <label for="settingOneSignalAppId">OneSignal App ID (Web Push Latar Belakang, Opsional)</label>
+          <input type="text" id="settingOneSignalAppId" class="field-input" placeholder="Misal: 12345678-abcd-ef01-2345-6789abcdef01" />
+          <span style="font-size:11px;color:var(--text-soft);">Digunakan untuk notifikasi push seperti WhatsApp saat aplikasi ditutup (di GitHub Pages / HTTPS).</span>
+        </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;flex-wrap:wrap;">
           <button type="button" class="icon-btn" id="cancelSettingsBtn">Batal</button>
           <button type="button" class="btn-primary" id="saveSettingsBtn">Simpan Pengaturan</button>
@@ -6569,12 +6580,19 @@
       document.getElementById("openSettingsBtn").addEventListener("click", () => {
         document.getElementById("settingFirebaseUrl").value = (state.cloudSync && state.cloudSync.firebaseUrl) || "";
         document.getElementById("settingCoupleCode").value = (state.cloudSync && state.cloudSync.coupleCode) || "";
+        const osInput = document.getElementById("settingOneSignalAppId");
+        if (osInput) osInput.value = (state.cloudSync && state.cloudSync.oneSignalAppId) || "";
       });
       document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+        const osVal = (document.getElementById("settingOneSignalAppId") && document.getElementById("settingOneSignalAppId").value.trim()) || "";
         state.cloudSync = {
           firebaseUrl: document.getElementById("settingFirebaseUrl").value.trim(),
-          coupleCode: document.getElementById("settingCoupleCode").value.trim()
+          coupleCode: document.getElementById("settingCoupleCode").value.trim(),
+          oneSignalAppId: osVal
         };
+        if (typeof initOneSignalIfConfigured === "function" && osVal) {
+          initOneSignalIfConfigured();
+        }
         saveState();
         renderKemenagCard();
       });
@@ -6956,6 +6974,7 @@
           state.berduaNotes.push(msg);
           saveState();
           pushFirebaseSyncIfConfigured();
+          if (typeof triggerOneSignalPushIfConfigured === "function") triggerOneSignalPushIfConfigured(msg);
           renderBerduaViewV2();
           showToast(`Pesan terkirim untuk ${getProfileName(msg.to)} 💌`);
         });
@@ -7034,6 +7053,189 @@
         showToast(state.motionEnabled ? "Animasi latar dinyalakan ✨" : "Animasi latar dijeda untuk fokus.");
       });
 
+
+
+      /* ================================================================
+         19. PWA MANIFEST, SERVICE WORKER (PUSH) & ONESIGNAL WEB PUSH v16
+      ================================================================ */
+      function initPwaManifest() {
+        try {
+          const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="42" fill="#FFF5F8"/><circle cx="96" cy="96" r="76" fill="#FCE7F3" stroke="#F472B6" stroke-width="5"/><path d="M114 48 a42 42 0 1 0 38 60 a32 32 0 1 1 -38 -60 z" fill="#0D6E52"/><path d="M128 52 l5 11 11 5 -11 5 -5 11 -5 -11 -11 -5 11 -5 z" fill="#DB2777"/><circle cx="70" cy="134" r="7" fill="#F472B6"/></svg>`;
+          const iconDataUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgIcon);
+          const manifestObj = {
+            name: "Jurnal Ibadahku",
+            short_name: "Jurnal Ibadah",
+            description: "Jurnal Ibadah Harian Muslimah, Suami & Ramadan",
+            start_url: "./",
+            display: "standalone",
+            orientation: "portrait",
+            background_color: "#FFF5F8",
+            theme_color: "#DB2777",
+            icons: [
+              { src: iconDataUrl, sizes: "192x192", type: "image/svg+xml", purpose: "any maskable" },
+              { src: iconDataUrl, sizes: "512x512", type: "image/svg+xml", purpose: "any maskable" }
+            ]
+          };
+          const link = document.getElementById("pwaManifestLink");
+          if (link) {
+            if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+              const blob = new Blob([JSON.stringify(manifestObj)], { type: "application/manifest+json" });
+              link.href = URL.createObjectURL(blob);
+            } else {
+              link.href = "data:application/manifest+json;charset=utf-8," + encodeURIComponent(JSON.stringify(manifestObj));
+            }
+          }
+        } catch (e) {}
+      }
+
+      function registerPwaServiceWorker() {
+        try {
+          if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+          if (!window.isSecureContext) return;
+          const swCode = `
+            self.addEventListener("install", () => self.skipWaiting());
+            self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+            self.addEventListener("push", (event) => {
+              let data = { title: "Jurnal Ibadahku", body: "Ada pesan & doa baru dari pasanganmu.", tag: "jurnal-berdua" };
+              try {
+                if (event.data) {
+                  const parsed = event.data.json();
+                  data = { ...data, ...parsed };
+                }
+              } catch (e) {
+                try { if (event.data) data.body = event.data.text(); } catch (_) {}
+              }
+              event.waitUntil(
+                self.registration.showNotification(data.title, {
+                  body: data.body,
+                  tag: data.tag || "jurnal-berdua",
+                  vibrate: [200, 100, 200],
+                  renotify: true,
+                  data: { url: "./?open_tab=berdua" }
+                })
+              );
+            });
+            self.addEventListener("notificationclick", (event) => {
+              event.notification.close();
+              event.waitUntil(
+                self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+                  for (const client of clients) {
+                    if ("focus" in client) {
+                      try { client.postMessage({ type: "OPEN_BERDUA" }); } catch (_) {}
+                      return client.focus();
+                    }
+                  }
+                  if (self.clients.openWindow) return self.clients.openWindow("./?open_tab=berdua");
+                })
+              );
+            });
+          `;
+          const swBlob = new Blob([swCode], { type: "application/javascript" });
+          const swUrl = URL.createObjectURL(swBlob);
+          Promise.resolve(navigator.serviceWorker.register(swUrl)).catch(() => {});
+          navigator.serviceWorker.addEventListener("message", (ev) => {
+            if (ev && ev.data && ev.data.type === "OPEN_BERDUA") {
+              switchProfile("berdua");
+            }
+          });
+        } catch (e) {}
+      }
+
+      let oneSignalLoaded = false;
+      function initOneSignalIfConfigured() {
+        try {
+          const appId = (state.cloudSync && state.cloudSync.oneSignalAppId || "").trim();
+          if (!appId) return;
+          if (!window.isSecureContext || window.self !== window.top) return; // Skip inside sandboxed iframes
+
+          if (!oneSignalLoaded) {
+            oneSignalLoaded = true;
+            window.OneSignalDeferred = window.OneSignalDeferred || [];
+            window.OneSignalDeferred.push(async function (OneSignal) {
+              try {
+                await OneSignal.init({ appId, allowLocalhostAsSecureOrigin: true });
+                if (OneSignal.User && typeof OneSignal.User.addTags === "function") {
+                  const roleTag = activeProfile === "suami" ? "suami" : "istri";
+                  const codeTag = (state.cloudSync && state.cloudSync.coupleCode) || "";
+                  OneSignal.User.addTags({ role: roleTag, couple_code: codeTag });
+                }
+              } catch (_) {}
+            });
+            const sdk = document.createElement("script");
+            sdk.src = "https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js";
+            sdk.defer = true;
+            sdk.async = true;
+            sdk.onerror = () => {};
+            document.head.appendChild(sdk);
+          } else if (window.OneSignal && window.OneSignal.User && typeof window.OneSignal.User.addTags === "function") {
+            const roleTag = activeProfile === "suami" ? "suami" : "istri";
+            const codeTag = (state.cloudSync && state.cloudSync.coupleCode) || "";
+            window.OneSignal.User.addTags({ role: roleTag, couple_code: codeTag });
+          }
+        } catch (e) {}
+      }
+
+      function registerOneSignalDeviceTags() {
+        try {
+          const appId = (state.cloudSync && state.cloudSync.oneSignalAppId || "").trim();
+          if (!appId) return;
+          initOneSignalIfConfigured();
+          if (window.OneSignal && window.OneSignal.User && typeof window.OneSignal.User.addTags === "function") {
+            window.OneSignal.User.addTags({
+              role: activeProfile === "suami" ? "suami" : lastSingleProfile,
+              couple_code: (state.cloudSync && state.cloudSync.coupleCode) || ""
+            });
+          }
+        } catch (e) {}
+      }
+
+      async function triggerOneSignalPushIfConfigured(msg) {
+        try {
+          const appId = (state.cloudSync && state.cloudSync.oneSignalAppId || "").trim();
+          const code = (state.cloudSync && state.cloudSync.coupleCode || "").trim();
+          if (!appId || !code || !msg) return;
+          // Note: Real client-to-client OneSignal REST push requires a backend proxy or Firebase Cloud Function
+          // to protect the REST API Key; store push intent inside Firebase under /push_queue so a worker/function can relay it.
+          const fbUrl = (state.cloudSync && state.cloudSync.firebaseUrl || "").trim().replace(/\/+$/, "");
+          if (fbUrl) {
+            await fetch(`${fbUrl}/jurnal_berdua/${encodeURIComponent(code)}/push_queue.json`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                app_id: appId,
+                target_role: msg.to,
+                couple_code: code,
+                title: `💌 Pesan & Doa Baru dari ${getProfileName(msg.from)}`,
+                body: msg.text,
+                tag: msg.id,
+                createdAt: Date.now()
+              })
+            }).catch(() => {});
+          }
+        } catch (e) {}
+      }
+
+      function checkOpenTabParam() {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get("open_tab") === "berdua") {
+            switchProfile("berdua");
+          }
+        } catch (e) {}
+      }
+
+      // Hook notification permission request to also tag OneSignal device
+      const _origReqNotif = requestDeviceNotificationPermission;
+      requestDeviceNotificationPermission = async function () {
+        await _origReqNotif();
+        registerOneSignalDeviceTags();
+      };
+
+      // Boot PWA safely
+      initPwaManifest();
+      registerPwaServiceWorker();
+      initOneSignalIfConfigured();
+      checkOpenTabParam();
 
     })();
   </script>
