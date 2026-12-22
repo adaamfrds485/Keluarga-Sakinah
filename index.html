@@ -3786,6 +3786,11 @@
           <input type="text" id="settingOneSignalAppId" class="field-input" placeholder="Misal: 12345678-abcd-ef01-2345-6789abcdef01" />
           <span style="font-size:11px;color:var(--text-soft);">Digunakan untuk notifikasi push seperti WhatsApp saat aplikasi ditutup (di GitHub Pages / HTTPS).</span>
         </div>
+        <div class="field-group">
+          <label for="settingPushWorkerUrl">Push Worker URL (Endpoint Relay Notifikasi, Opsional)</label>
+          <input type="url" id="settingPushWorkerUrl" class="field-input" placeholder="https://push-worker.domain-kamu.workers.dev" />
+          <span style="font-size:11px;color:var(--text-soft);">Menerima POST JSON { appId, targetRole, coupleCode, title, message, url } saat pesan doa dikirim.</span>
+        </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;flex-wrap:wrap;">
           <button type="button" class="icon-btn" id="cancelSettingsBtn">Batal</button>
           <button type="button" class="btn-primary" id="saveSettingsBtn">Simpan Pengaturan</button>
@@ -6582,13 +6587,17 @@
         document.getElementById("settingCoupleCode").value = (state.cloudSync && state.cloudSync.coupleCode) || "";
         const osInput = document.getElementById("settingOneSignalAppId");
         if (osInput) osInput.value = (state.cloudSync && state.cloudSync.oneSignalAppId) || "";
+        const pwInput = document.getElementById("settingPushWorkerUrl");
+        if (pwInput) pwInput.value = (state.cloudSync && state.cloudSync.pushWorkerUrl) || "";
       });
       document.getElementById("saveSettingsBtn").addEventListener("click", () => {
         const osVal = (document.getElementById("settingOneSignalAppId") && document.getElementById("settingOneSignalAppId").value.trim()) || "";
+        const pwVal = (document.getElementById("settingPushWorkerUrl") && document.getElementById("settingPushWorkerUrl").value.trim()) || "";
         state.cloudSync = {
           firebaseUrl: document.getElementById("settingFirebaseUrl").value.trim(),
           coupleCode: document.getElementById("settingCoupleCode").value.trim(),
-          oneSignalAppId: osVal
+          oneSignalAppId: osVal,
+          pushWorkerUrl: pwVal
         };
         if (typeof initOneSignalIfConfigured === "function" && osVal) {
           initOneSignalIfConfigured();
@@ -7178,12 +7187,20 @@
       function registerOneSignalDeviceTags() {
         try {
           const appId = (state.cloudSync && state.cloudSync.oneSignalAppId || "").trim();
+          const roleTag = activeProfile === "suami" ? "suami" : lastSingleProfile;
+          const codeTag = (state.cloudSync && state.cloudSync.coupleCode || "").trim();
           if (!appId) return;
           initOneSignalIfConfigured();
           if (window.OneSignal && window.OneSignal.User && typeof window.OneSignal.User.addTags === "function") {
-            window.OneSignal.User.addTags({
-              role: activeProfile === "suami" ? "suami" : lastSingleProfile,
-              couple_code: (state.cloudSync && state.cloudSync.coupleCode) || ""
+            Promise.resolve(window.OneSignal.User.addTags({ role: roleTag, couple_code: codeTag })).catch(() => {});
+          } else {
+            window.OneSignalDeferred = window.OneSignalDeferred || [];
+            window.OneSignalDeferred.push(function (OneSignal) {
+              try {
+                if (OneSignal && OneSignal.User && typeof OneSignal.User.addTags === "function") {
+                  Promise.resolve(OneSignal.User.addTags({ role: roleTag, couple_code: codeTag })).catch(() => {});
+                }
+              } catch (_) {}
             });
           }
         } catch (e) {}
@@ -7191,26 +7208,51 @@
 
       async function triggerOneSignalPushIfConfigured(msg) {
         try {
+          if (!msg) return;
           const appId = (state.cloudSync && state.cloudSync.oneSignalAppId || "").trim();
           const code = (state.cloudSync && state.cloudSync.coupleCode || "").trim();
-          if (!appId || !code || !msg) return;
-          // Note: Real client-to-client OneSignal REST push requires a backend proxy or Firebase Cloud Function
-          // to protect the REST API Key; store push intent inside Firebase under /push_queue so a worker/function can relay it.
+          const workerUrl = (state.cloudSync && state.cloudSync.pushWorkerUrl || "").trim();
+          const title = `💌 Pesan & Doa Baru dari ${getProfileName(msg.from)}`;
+          const baseHref = (window.location.href || "").split("?")[0];
+          const targetUrl = `${baseHref}?open_tab=berdua`;
+
+          // 1. Send POST JSON directly to user-configured Push Worker URL (never throws unhandled rejection)
+          if (workerUrl) {
+            try {
+              await fetch(workerUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  appId,
+                  targetRole: msg.to,
+                  coupleCode: code,
+                  title,
+                  message: msg.text,
+                  url: targetUrl
+                })
+              }).catch(() => {});
+            } catch (_) {}
+          }
+
+          // 2. Also keep Firebase push_queue relay intact when OneSignal App ID + Couple Code + Firebase URL are set
           const fbUrl = (state.cloudSync && state.cloudSync.firebaseUrl || "").trim().replace(/\/+$/, "");
-          if (fbUrl) {
-            await fetch(`${fbUrl}/jurnal_berdua/${encodeURIComponent(code)}/push_queue.json`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                app_id: appId,
-                target_role: msg.to,
-                couple_code: code,
-                title: `💌 Pesan & Doa Baru dari ${getProfileName(msg.from)}`,
-                body: msg.text,
-                tag: msg.id,
-                createdAt: Date.now()
-              })
-            }).catch(() => {});
+          if (appId && code && fbUrl) {
+            try {
+              await fetch(`${fbUrl}/jurnal_berdua/${encodeURIComponent(code)}/push_queue.json`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  app_id: appId,
+                  target_role: msg.to,
+                  couple_code: code,
+                  title,
+                  body: msg.text,
+                  tag: msg.id,
+                  url: targetUrl,
+                  createdAt: Date.now()
+                })
+              }).catch(() => {});
+            } catch (_) {}
           }
         } catch (e) {}
       }
